@@ -116,6 +116,7 @@ IDE 重启 / 9420 被别的客户端占用 / 久置不用都会让 ws 静默断�
 | 现象 | 处理 |
 |---|---|
 | 服务端口已关闭 | 设置 → 安全设置 → 打开「服务端口」（是设置页那个端口，不是 9420） |
+| 服务端口已开，但 `ensure_ready` / `wechatide_*` 全线超时，`cli auto` 日志停在 `Fetching AppID permissions` | 设置 → 安全设置 → 打开「自动化接口打开工具时默认信任项目」。信任确认弹窗会把 CLI 启动挂住，导致连官方 `wechatide_*` 都超时；**重装 / 换机会重置 IDE 安全开关**，端口与登录态都正常时优先查它 |
 | 返回 `{pending, taskId, userAction}` | 不是出错：按 userAction 在工具里操作，再 `wechatide_poll_task` 续查 |
 | 登录失效 | 扫码登录后重试 |
 | `wechatide_auth_required` | 冷启动未完成或需重新授权：等 10-20s 或点「同意」，别改安全设置 |
@@ -123,6 +124,7 @@ IDE 重启 / 9420 被别的客户端占用 / 久置不用都会让 ws 静默断�
 | `ide_window_not_active` | 项目窗口没打开 / 最小化到托盘：切到前台再试 |
 | 截图只有百来像素宽、看不出问题 | IDE 窗口被压小，模拟器跟着缩。`simulator_screenshot` 已默认自动最大化；仍偏小说明模拟器缩放档位不是 100%（官方无接口可调，手动拨到 100%），或改用 `evaluate` + `createSelectorQuery` 做结构化断言 |
 | 单个工具卡满超时 | `projectPath` 大小写与 DevTools 记录不一致：留空走自动探测 |
+| IDE 里导入多个同名 / 同 AppID 项目，自动探测连错 | MCP 配置里设 `WECHAT_DEVTOOLS_PROJECT` 指向项目绝对路径，或调用时显式传 `projectPath`；`status` / `evaluate` 等无此参数的工具靠 `currentPagePath` 复核；必要时把副本从 IDE 项目列表移除 |
 | `command_quote_issue` | Windows 吞双引号：grep 正则用单引号 `'error\|fail'` |
 | connect 失败 / 超时 | 端口没起：AI 调 `ensure_ready`，或手动 `cli.bat auto --project X --auto-port 9420`，等 30s |
 | `evaluate` 报 Unexpected number | `fn` 须是函数表达式 `() => ...` |
