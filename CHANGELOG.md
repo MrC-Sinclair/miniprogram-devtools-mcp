@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 跟进官方 wechatide-skill v0.3.11 → v0.3.16（开发者工具内置版本）：静态核对本 MCP 封装
+  直连的工具名均在、无废弃且必填参数未变（新增 4 个工具走 `wechatide_call` 透传自动覆盖），
+  将 `lib/wechatide.js` 的 `TESTED_SKILL_VERSION` 更新为 `0.3.16`，`wechatide_status` 的
+  `versionRelation` 恢复 `equal`。未逐个实调上传/预览等需人工确认的工具。
+
 ### Added
 
 - **自动最大化 IDE 窗口，治「截图分辨率太低」**：`simulator_screenshot` 与 `ensure_ready`
