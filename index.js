@@ -258,7 +258,10 @@ const TOOLS = [
       '端口已监听则直接连接 → 否则自动查找 cli.bat 并启动 `cli.bat auto --project <projectPath> ' +
       '--auto-port <port>` 等端口就绪后连接。失败时返回结构化 blocker，仅以下情况需人工介入：' +
       'DevTools 未安装 / 未登录（需扫码）/ 设置-安全设置-服务端口未开启。' +
-      'projectPath 和 port 均可省略：项目路径自动探测（含 DevTools 最近打开列表），端口自动扫描 9420-9430。',
+      'projectPath 和 port 均可省略：项目路径自动探测（含 DevTools 最近打开列表），端口自动扫描 9420-9430。' +
+      '返回 ready:true 只表示逻辑层可连接；另附 viewReady（视图层渲染探针：wx.createSelectorQuery 能否返回）' +
+      '与 windowReady（IDE 项目窗口是否存在）。viewReady:false 不阻断（纯逻辑层 evaluate 仍可用），但会带 warning——' +
+      '此时元素查询与页面渲染会失败，需在开发者工具界面里正常打开项目窗口。',
     inputSchema: {
       type: 'object',
       properties: {
@@ -416,7 +419,9 @@ const TOOLS = [
   },
   {
     name: 'element_tap',
-    description: '点击当前页面的元素（通过选择器）',
+    description:
+      '点击当前页面的元素（通过选择器）。找不到时会等待重试（waitMs 默认 1500ms）；' +
+      '视图层未渲染时返回 view_layer_not_ready，而不是误导性的 Element not found',
     inputSchema: {
       type: 'object',
       properties: {
@@ -424,18 +429,28 @@ const TOOLS = [
           type: 'string',
           description: 'CSS-like 选择器，如 ".btn-submit" 或 "#login-btn"',
         },
+        waitMs: {
+          type: 'number',
+          description: '找不到元素时的等待重试时长（毫秒），默认 1500；0 表示只查一次不重试',
+          default: 1500,
+        },
       },
       required: ['selector'],
     },
   },
   {
     name: 'element_input',
-    description: '在当前页面的输入框输入内容',
+    description: '在当前页面的输入框输入内容（找不到元素时按 waitMs 短等待重试，默认 1500ms）',
     inputSchema: {
       type: 'object',
       properties: {
         selector: { type: 'string', description: '输入框选择器' },
         value: { type: 'string', description: '要输入的内容' },
+        waitMs: {
+          type: 'number',
+          description: '找不到元素时的等待重试时长（毫秒），默认 1500；0 表示只查一次不重试',
+          default: 1500,
+        },
       },
       required: ['selector', 'value'],
     },
@@ -454,6 +469,11 @@ const TOOLS = [
         },
         x: { type: 'number', description: '横向滚动目标位置（px），默认 0', default: 0 },
         y: { type: 'number', description: '纵向滚动目标位置（px），默认 0', default: 0 },
+        waitMs: {
+          type: 'number',
+          description: '指定 selector 时找不到元素的等待重试时长（毫秒），默认 1500；0 表示只查一次',
+          default: 1500,
+        },
       },
     },
   },
@@ -896,6 +916,81 @@ async function waitRuntimeReadyBestEffort(timeoutMs = 60000) {
 }
 
 /**
+ * 视图层探针：在逻辑层用 wx.createSelectorQuery 查一次视口，能拿到 rect 才算渲染层活着。
+ *
+ * 为什么不能只看 wx / getApp()：它们只能证明 AppService（逻辑层）就绪。项目窗口没打开、
+ * 模拟器没渲染或自动化实例与 GUI 窗口没对上时，逻辑层照样能 evaluate，但元素查询会被
+ * automator 吞成 null、createSelectorQuery 超时——这次「逻辑层活着、视图层没起来」的
+ * 半残状态就是被这个盲区放过的。探针永不抛错，只返回 { ok, reason }，由调用方决定提示。
+ */
+async function probeViewLayer(timeoutMs = 6000) {
+  if (!mp) return { ok: false, reason: 'not_connected' };
+  try {
+    // 注意：必须用块体箭头 `() => { return ... }`。实测 automator 发送「表达式体箭头 +
+    // `=>` 后换行写 new Promise(...)」时，AppService 侧会直接返回 undefined（不报错），
+    // 探针会误判成视图层未响应；块体写法稳定返回 Promise 结果。
+    const probeFn = () => {
+      return new Promise((resolve) => {
+        let done = false;
+        const finish = (ok, reason) => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve({ ok, reason });
+        };
+        const timer = setTimeout(() => finish(false, 'timeout'), 3000);
+        try {
+          if (typeof wx === 'undefined' || typeof wx.createSelectorQuery !== 'function') {
+            finish(false, 'createSelectorQuery_unavailable');
+            return;
+          }
+          wx.createSelectorQuery()
+            .selectViewport()
+            .boundingClientRect((rect) => finish(!!rect, rect ? 'ok' : 'empty_rect'))
+            .exec();
+        } catch (e) {
+          finish(false, e && e.message ? e.message : 'query_error');
+        }
+      });
+    };
+    const r = await withTimeout(mp.evaluate(probeFn), timeoutMs, 'viewProbe');
+    if (r && r.ok) return { ok: true, reason: 'ok' };
+    return { ok: false, reason: (r && r.reason) || 'unknown' };
+  } catch (e) {
+    return { ok: false, reason: e.message || 'viewProbe_failed' };
+  }
+}
+
+/**
+ * 汇总 ensure_ready 的视图层/窗口诊断字段。
+ * 只做降级提示，不改写 ready 结论：纯逻辑层用法（evaluate / get_data 等）在窗口没起来时
+ * 仍然可用，硬失败会误伤；但必须把 viewReady / windowReady / warning 明明白白返回。
+ */
+function readinessDiagnostics(view, window) {
+  const viewReady = !!(view && view.ok);
+  // 只有明确「IDE 没运行 / 找不到项目窗口」才判 windowReady=false；
+  // powershell_failed / unsupported_platform 属于探测能力不足，记为 null 不误报
+  const missingWindow =
+    window &&
+    window.ok === false &&
+    (window.reason === 'project_window_not_found' || window.reason === 'ide_not_running');
+  const windowReady = missingWindow ? false : window && window.ok === true ? true : null;
+  const out = { viewReady, windowReady };
+  if (!viewReady) {
+    out.viewProbeError = (view && view.reason) || 'unknown';
+    out.warning =
+      '逻辑层已连接，但视图层未响应（模拟器/WebView 没渲染）：元素查询与 wx.createSelectorQuery 会超时。' +
+      '请在开发者工具界面里正常打开项目窗口后重试 ensure_ready' +
+      (missingWindow ? `（窗口检查: ${window.reason}）` : '');
+  } else if (missingWindow) {
+    out.warning =
+      `视图层可用，但未找到 IDE 项目窗口（${window.reason}）：官方 wechatide 工具（截图/console/预览）可能失败，` +
+      '请确认项目窗口已打开且路径与 DevTools 记录一致（大小写、多副本）';
+  }
+  return out;
+}
+
+/**
  * ensure_ready：一键确保调试环境就绪
  * 已连接 → 返回；端口已监听 → 连接；否则自动启动 cli.bat 后连接。
  * 失败返回结构化 blocker，Agent 据此决定自助重试还是找人工。
@@ -907,9 +1002,29 @@ async function handleEnsureReady(args) {
   const projectPath = resolveProject(args.projectPath);
 
   // 1. 已连接，幂等返回（顺带把窗口拉满：IDE 重启后窗口会回到上次的小尺寸）
-  if (mp) {
+  //    先探活：mp 可能只是死引用（ws 已静默断开），直接返回 ready:true 会误导调用方
+  if (mp && (await probeAlive())) {
     const window = await ensureMaxWindow(projectPath, args.maximizeWindow);
-    return ok({ ready: true, connected: true, port: currentPort, startedBySelf: false, projectPath, window });
+    const view = await probeViewLayer();
+    return ok({
+      ready: true,
+      connected: true,
+      port: currentPort,
+      startedBySelf: false,
+      projectPath,
+      ...readinessDiagnostics(view, window),
+      window,
+    });
+  }
+  if (mp) {
+    try {
+      await mp.disconnect();
+    } catch (_) {
+      /* 已经死了，忽略 */
+    }
+    mp = null;
+    currentPort = null;
+    lastAliveAt = 0;
   }
 
   // 2. 默认端口没监听时先扫一遍端口段：可能 DevTools 已经开在别的端口上
@@ -923,12 +1038,13 @@ async function handleEnsureReady(args) {
   }
 
   // 3. 端口已在监听 → 直接连接
-    if (await checkPort(port)) {
+  if (await checkPort(port)) {
     try {
       await connectWithRetry(port, 2, 2000);
       // 端口通 ≠ 运行时就绪：等 AppService 起来，避免首个 automator 调用超时
       const runtimeReady = await waitRuntimeReadyBestEffort();
       const window = await ensureMaxWindow(projectPath, args.maximizeWindow);
+      const view = runtimeReady ? await probeViewLayer() : { ok: false, reason: 'runtime_not_ready' };
       return ok({
         ready: true,
         connected: true,
@@ -937,6 +1053,7 @@ async function handleEnsureReady(args) {
         startedBySelf: false,
         projectPath,
         runtimeReady,
+        ...readinessDiagnostics(view, window),
         window,
       });
     } catch (e) {
@@ -992,6 +1109,7 @@ async function handleEnsureReady(args) {
     // 冷启动尤其需要：cli.bat auto 拉起后编译还要几十秒
     const runtimeReady = await waitRuntimeReadyBestEffort();
     const window = await ensureMaxWindow(projectPath, args.maximizeWindow);
+    const view = runtimeReady ? await probeViewLayer() : { ok: false, reason: 'runtime_not_ready' };
     return ok({
       ready: true,
       connected: true,
@@ -1000,6 +1118,7 @@ async function handleEnsureReady(args) {
       cliPath,
       projectPath,
       runtimeReady,
+      ...readinessDiagnostics(view, window),
       window,
     });
   } catch (e) {
@@ -1078,15 +1197,13 @@ async function ensureAlive(args) {
 }
 
 /**
- * 需要活跃 automator 连接（或需要项目窗口已打开）的工具。
- * wechatide 组也包含在内：simulator_screenshot / console / preview / upload 都要求
- * 项目窗口在前，而窗口正是 ensure_ready 拉起的；让它们也走自愈，
- * 就不会再出现「连接掉了但工具照跑、然后报 ide_window_not_active」这类假失败。
- * 不含 wechatide_status / wechatide_poll_task / wechatide_help / project_list
- * ——这几个不依赖连接，别让它们产生打开 IDE 的副作用。
+ * 需要活跃 automator 连接（ws 9420）的工具：走 ensureAlive 硬自愈——
+ * 活着直接放行，死了自动重连，仍连不上返回结构化 blocker。
+ * 不含 wechatide 通道：截图/console/预览/上传等依赖的是 IDE 项目窗口而非 ws，
+ * 走下面的 softDropStaleConnection（软清理），避免 ws 探活失败时误触发 ensure_ready
+ * 再次执行 cli auto（可能带来 App 重载等副作用）。
  */
 const CONNECTION_TOOLS = new Set([
-  // automator 直连
   'evaluate',
   'page_stack',
   'navigate_to',
@@ -1101,7 +1218,17 @@ const CONNECTION_TOOLS = new Set([
   'rebuild',
   'build_npm',
   'auto_test',
-  // wechatide CLI（需要项目窗口已打开）
+]);
+
+/**
+ * wechatide 通道工具（依赖 IDE 项目窗口，不依赖 automator ws）：
+ * 调用前只清理已死的 mp 引用（不自动重连、不拉起 cli auto）；窗口问题由
+ * lib/wechatide.js 的 classifyCliFailure 返回 ide_window_not_active blocker，
+ * 提示调用方显式调 ensure_ready 处理。
+ * 不含 wechatide_status / wechatide_poll_task / wechatide_help / project_list
+ * ——这几个完全离线/只读，无需任何检查。
+ */
+const WECHATIDE_TOOLS = new Set([
   'simulator_screenshot',
   'get_simulator_console',
   'get_simulator_network',
@@ -1110,6 +1237,28 @@ const CONNECTION_TOOLS = new Set([
   'upload',
   'wechatide_call',
 ]);
+
+/**
+ * 软清理：mp 引用若已死就丢掉，但不自动重连/拉起 IDE。
+ * 用途：wechatide 通道工具不需要 ws，探活失败只代表 automator 会话掉了，
+ * 不该顺带触发 ensure_ready（cli auto 可能重载小程序）。
+ */
+async function softDropStaleConnection() {
+  if (!mp) return;
+  if (Date.now() - lastAliveAt < ALIVE_CACHE_MS) return;
+  if (await probeAlive(3000)) {
+    lastAliveAt = Date.now();
+    return;
+  }
+  try {
+    await mp.disconnect();
+  } catch (_) {
+    /* 已经死了，忽略 */
+  }
+  mp = null;
+  currentPort = null;
+  lastAliveAt = 0;
+}
 
 /** 从工具返回体里取出结构化数据（ok() 把内容 JSON 化塞进 content[0].text） */
 function parseResult(result) {
@@ -1409,19 +1558,83 @@ async function handleGetData() {
   }
 }
 
+const ELEMENT_WAIT_DEFAULT_MS = 1500;
+const ELEMENT_POLL_INTERVAL_MS = 300;
+
+/**
+ * 查找当前页元素：短轮询容忍异步渲染；找不到时先探视图层，再决定报什么错。
+ *
+ * 为什么不能直接 `if (!element) return err('Element not found')`：
+ * miniprogram-automator 的 Page.$ 会把 Page.getElement 的任何协议错误都 catch 成 null
+ * （见 node_modules/miniprogram-automator/out/Page.js），视图层挂掉/没渲染时同样返回 null。
+ * 直接翻译成 Element not found 会把「界面没起来」伪装成「选择器写错」，调用方无从排查。
+ *
+ * @returns {Promise<{element?: object, result?: object}>} 二选一：找到元素或已格式化的错误返回
+ */
+async function findElementForAction(page, selector, waitMs, actionLabel) {
+  const rawWait =
+    waitMs === undefined || waitMs === null || waitMs === '' ? ELEMENT_WAIT_DEFAULT_MS : Number(waitMs);
+  const wait = Number.isFinite(rawWait) ? Math.max(0, rawWait) : ELEMENT_WAIT_DEFAULT_MS;
+  const deadline = Date.now() + wait;
+  let view = null;
+  for (;;) {
+    let element = null;
+    try {
+      element = await withTimeout(page.$(selector), 3000, 'page.$');
+    } catch (_) {
+      element = null;
+    }
+    if (element) return { element };
+    // 第一次未命中先确认视图层是否活着：死了就不必空等轮询，直接报真实原因
+    if (!view) {
+      view = await probeViewLayer();
+      if (!view.ok) {
+        return {
+          result: errBlock(
+            'view_layer_not_ready',
+            `无法执行 ${actionLabel}(${selector})：视图层未响应（${view.reason}）`,
+            '页面节点查询依赖模拟器渲染层：请在微信开发者工具界面里正常打开项目窗口，' +
+              '确认模拟器已显示当前页面后重试（不要只依赖命令行启动的自动化实例）；' +
+              '可先调 ensure_ready 看 viewReady / window 字段定位'
+          ),
+        };
+      }
+    }
+    const remain = deadline - Date.now();
+    if (remain <= 0) break;
+    await sleep(Math.min(ELEMENT_POLL_INTERVAL_MS, remain));
+  }
+  // 视图层正常但选择器确实没命中：附上当前页面与页面栈，便于判断是不是切错页/还没渲染
+  let pagePath = (page && page.path) || null;
+  let stackDepth = null;
+  try {
+    const stack = await withTimeout(mp.pageStack(), 5000, 'pageStack');
+    if (Array.isArray(stack)) {
+      stackDepth = stack.length;
+      if (!pagePath && stack.length) pagePath = stack[stack.length - 1].path;
+    }
+  } catch (_) {
+    /* 诊断信息拿不到不影响主错误 */
+  }
+  const where = pagePath ? `当前页面 ${pagePath}` : '当前页面未知';
+  const depth = stackDepth === null ? '' : `，页面栈深度 ${stackDepth}`;
+  return {
+    result: err(
+      `Element not found: ${selector}（${where}${depth}，视图层正常）。` +
+        '若刚切页可稍后重试或调大 waitMs；若节点在自定义组件内或 wx:if 未渲染分支中，请检查选择器'
+    ),
+  };
+}
+
 async function handleElementTap(args) {
   ensureConnected();
   const { selector } = args;
   if (!selector) return err('selector is required');
   try {
     const page = await withTimeout(mp.currentPage(), API_TIMEOUT_MS, 'currentPage');
-    const element = await withTimeout(
-      page.$(selector),
-      API_TIMEOUT_MS,
-      'page.$'
-    );
-    if (!element) return err(`Element not found: ${selector}`);
-    await withTimeout(element.tap(), API_TIMEOUT_MS, 'element.tap');
+    const found = await findElementForAction(page, selector, args.waitMs, 'element_tap');
+    if (found.result) return found.result;
+    await withTimeout(found.element.tap(), API_TIMEOUT_MS, 'element.tap');
     return ok(`Tapped ${selector}`);
   } catch (e) {
     return err(e.message);
@@ -1436,14 +1649,10 @@ async function handleElementInput(args) {
   }
   try {
     const page = await withTimeout(mp.currentPage(), API_TIMEOUT_MS, 'currentPage');
-    const element = await withTimeout(
-      page.$(selector),
-      API_TIMEOUT_MS,
-      'page.$'
-    );
-    if (!element) return err(`Element not found: ${selector}`);
+    const found = await findElementForAction(page, selector, args.waitMs, 'element_input');
+    if (found.result) return found.result;
     await withTimeout(
-      element.input(value),
+      found.element.input(value),
       API_TIMEOUT_MS,
       'element.input'
     );
@@ -1460,8 +1669,9 @@ async function handleElementScroll(args) {
     if (selector) {
       // 元素内滚动：Element.scrollTo(x, y)
       const page = await withTimeout(mp.currentPage(), API_TIMEOUT_MS, 'currentPage');
-      const element = await withTimeout(page.$(selector), API_TIMEOUT_MS, 'page.$');
-      if (!element) return err(`Element not found: ${selector}`);
+      const found = await findElementForAction(page, selector, args.waitMs, 'element_scroll');
+      if (found.result) return found.result;
+      const element = found.element;
       // automator 的 Element.create 按 tagName 分派，只有 <scroll-view> 才是带 scrollTo 的
       // ScrollViewElement；传其它标签会抛 "element.scrollTo is not a function"，
       // AI 从这条报错里看不出原因，无法自助纠正。这里显式判定并给出可操作提示。
@@ -1702,11 +1912,12 @@ async function handleWechatideHelp(args) {
 }
 
 async function handleSimulatorScreenshot(args) {
+  let window = null;
   try {
     const ctx = wechatideContext(args);
     const projectPath = wechatideProject(args);
     // 先拉窗口再截图：截图是模拟器面板的屏幕像素裁剪，窗口小则分辨率小（详见 lib/window.js）
-    const window = await ensureMaxWindow(projectPath, args.maximizeWindow);
+    window = await ensureMaxWindow(projectPath, args.maximizeWindow);
     const flags = buildFlags({
       project: projectPath,
       path: args.path,
@@ -1727,6 +1938,18 @@ async function handleSimulatorScreenshot(args) {
     const hint = ideWindow.smallScreenshotHint(result && result.imageWidth);
     return ok({ projectPath, window, ...result, ...(hint ? { hint } : {}) });
   } catch (e) {
+    // 窗口检查先于官方调用：失败时把窗口原因拼进错误，别被官方 CLI 的泛化报错盖掉
+    if (
+      window &&
+      window.ok === false &&
+      (window.reason === 'project_window_not_found' || window.reason === 'ide_not_running')
+    ) {
+      const suffix = `（窗口检查: ${window.reason}）`;
+      if (e instanceof WechatideError) {
+        return errBlock(e.blocker, `${e.message}${suffix}`, e.hint);
+      }
+      return err(`${e.message}${suffix}`);
+    }
     return wechatideErr(e);
   }
 }
@@ -1938,12 +2161,13 @@ async function handleRunCheck(args) {
 // ============ 工具分发 ============
 
 async function dispatch(name, args) {
-  // 统一连接自愈闸门：依赖连接的工具先过 ensureAlive——活着直接放行，死了自动重连，
-  // 连不上才返回结构化 blocker。这是「截图/console 偶发假失败」的根治点：
-  // 调用方不必记得先连接，每个 handler 也不必各写一遍重试。
+  // 统一连接自愈闸门：automator 工具走 ensureAlive（活着放行/死了自动重连/连不上返回
+  // 结构化 blocker）；wechatide 工具只做软清理（清掉已死的 ws 引用，不自动拉起 IDE）。
   if (CONNECTION_TOOLS.has(name)) {
     const gate = await ensureAlive(args || {});
     if (gate) return gate;
+  } else if (WECHATIDE_TOOLS.has(name)) {
+    await softDropStaleConnection();
   }
   switch (name) {
     case 'ensure_ready':

@@ -10,9 +10,29 @@
   直连的工具名均在、无废弃且必填参数未变（新增 4 个工具走 `wechatide_call` 透传自动覆盖），
   将 `lib/wechatide.js` 的 `TESTED_SKILL_VERSION` 更新为 `0.3.16`，`wechatide_status` 的
   `versionRelation` 恢复 `equal`。未逐个实调上传/预览等需人工确认的工具。
+- **wechatide 通道工具改为软清理，不再触发 ws 自动重连**：`simulator_screenshot` /
+  `get_simulator_console` / `get_simulator_network` / `create_preview_qrcode` /
+  `auto_preview` / `upload` / `wechatide_call` 依赖 IDE 项目窗口而非 automator ws，
+  调用前只清理已死的 `mp` 引用（`softDropStaleConnection`），不自动重连、不拉起
+  `cli auto`，避免探活失败误触发 App 重载；窗口问题由错误分类返回
+  `ide_window_not_active` blocker 提示显式 `ensure_ready`。automator 直连 14 个工具的
+  `ensureAlive` 硬自愈保持不变。
 
 ### Added
 
+- **`ensure_ready` 视图层探针与窗口诊断（非阻断）**：新增 `probeViewLayer()`，在逻辑层用
+  `wx.createSelectorQuery().selectViewport().boundingClientRect()` 探一次视口，返回
+  `viewReady` / `viewProbeError`；结合窗口检查返回 `windowReady`。`ready:true` 语义保持
+  「逻辑层可连接」不变（纯逻辑层 `evaluate` / `get_data` 用法不被误伤），`viewReady:false`
+  或找不到项目窗口时在返回值里附 `warning` 说明原因。同时修复 `ensure_ready` 在 `mp`
+  为死引用时直接返回 `ready:true` 的问题：先 `probeAlive`，死了清掉后走重连流程。
+- **元素操作短等待 + 真实原因诊断**：`element_tap` / `element_input` / `element_scroll`
+  新增可选 `waitMs`（默认 1500ms，0 表示只查一次），异步渲染不再立刻假失败；
+  `page.$` 返回 null 时先跑视图层探针——视图层没响应返回结构化 blocker
+  `view_layer_not_ready`，视图层正常才报 `Element not found`，并附带当前页面路由与页面栈深度。
+- **`simulator_screenshot` 失败保留窗口原因**：先跑的窗口检查若明确返回
+  `project_window_not_found` / `ide_not_running`，错误信息会附上该原因，不再被官方 CLI 的
+  泛化报错盖掉。
 - **自动最大化 IDE 窗口，治「截图分辨率太低」**：`simulator_screenshot` 与 `ensure_ready`
   新增 `maximizeWindow`（默认 `true`），截图/就绪前把项目窗口拉满再动手。根因是
   `simulator_screenshot` 截的是模拟器面板**当前渲染出来的屏幕像素**，不是设备原生 750px——
@@ -31,6 +51,18 @@
   注意 IDE 重启后窗口会回到上次的小尺寸，故每次测试入口都重新拉一次，而非只做一次。
 - **新工具 `ide_window`**（第 32 个）：`action=info|maximize|restore` 读/改 IDE 项目窗口几何，
   返回前后宽高与 `maximized`，用于手动排查窗口状态。不需要 automator 连接。
+
+### Fixed
+
+- **e2e 脚本缺本机配置时不再用示例占位符硬跑**：`e2e-all-tools.js` 与
+  `e2e-edge-cases.js` 的 `loadE2EConfig()` 只读 `e2e.config.js`（已 gitignore），
+  缺失时返回空配置；容器元素/输入框/子包页/tabBar 页/wxml/表单输入等依赖夹具的
+  用例自动 SKIP（不再回落到 `e2e.config.example.js` 的 `/pages/your-tab-page/...`
+  等占位符，避免未配置者直接跑出一堆假 FAIL/WARN，也避免误把本机真实配置带进分享）。
+- **官方 CLI 的 `project window not found` 归入 `ide_window_not_active`**：
+  `classifyCliFailure` 新增匹配（含 `project_window_not_found` / 中文「未找到项目窗口」），
+  不再落入通用 `wechatide_error`；hint 明确提示用界面正常打开项目、核对 `--project`
+  路径大小写/多副本，并可查 `ide_window info` 或 `ensure_ready` 的 `window` 字段。
 
 ## [0.5.0] - 2026-10-21
 

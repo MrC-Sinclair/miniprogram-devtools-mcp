@@ -25,14 +25,13 @@ const REPORT_MD = path.join(__dirname, 'e2e-edge-report.md');
 // 页面路径 / 选择器 / data 字段这些「只有被测小程序才知道」的值，一律从 e2e.config.js 读。
 // e2e.config.js 已 gitignore（含本机真实项目信息）；仓库里只有占位用的 e2e.config.example.js。
 function loadE2EConfig() {
-  for (const f of ['./e2e.config', './e2e.config.example']) {
-    try {
-      return require(f);
-    } catch (_) {
-      /* 本机配置不存在时回落到仓库内的示例，相关用例会自动降级 */
-    }
+  // 只读本机 e2e.config.js（已 gitignore）；缺失时返回空配置，让项目专属用例自动跳过。
+  // 不再回落到 e2e.config.example.js：示例里的占位符会被当真去跑，导致未配置的人看到假失败。
+  try {
+    return require('./e2e.config');
+  } catch (_) {
+    return {};
   }
-  return {};
 }
 
 const CFG = Object.assign(
@@ -335,13 +334,17 @@ async function main() {
       await step('元素', 'element_scroll', { x: 0, y: -50 }, ({ isError, text }) =>
         !isError ? '负坐标不崩溃 ✓' : WA(`负值被拒或不支持: ${short(text, 140)}`)
       );
-      await step('元素', 'element_scroll', { selector: CFG.containerSelector || '.page', y: 30 }, ({ isError, text }) => {
-        // 修复后：不再抛不可读的 "element.scrollTo is not a function"，而是明确说只有 scroll-view 才支持
-        if (!isError) return OK(`容器内滚动 → ${text.trim()}`);
-        return /scroll-view/.test(text) && /<view>/.test(text)
-          ? OK(`非 scroll-view 给出可自助纠正的提示 ✓ ${short(text, 120)}`)
-          : NO(`期望含 scroll-view 提示，实际: ${short(text)}`);
-      });
+      if (CFG.containerSelector) {
+        await step('元素', 'element_scroll', { selector: CFG.containerSelector, y: 30 }, ({ isError, text }) => {
+          // 修复后：不再抛不可读的 "element.scrollTo is not a function"，而是明确说只有 scroll-view 才支持
+          if (!isError) return OK(`容器内滚动 → ${text.trim()}`);
+          return /scroll-view/.test(text) && /<view>/.test(text)
+            ? OK(`非 scroll-view 给出可自助纠正的提示 ✓ ${short(text, 120)}`)
+            : NO(`期望含 scroll-view 提示，实际: ${short(text)}`);
+        });
+      } else {
+        log('  [SKIP] 容器滚动用例：e2e.config.js 未配置 containerSelector');
+      }
 
       // ===== F. element_input 正向（动态渲染 input 后输入）=====
       // 依赖「被测项目的表单页 + 一个用 setData 唤出的 input」，全部来自 e2e.config.js。
@@ -403,16 +406,17 @@ async function main() {
         Array.isArray(json.pages) ? `depth=${json.depth} → ${short(json.pages.map((p) => p.path), 120)}` : NO(short(json))
       );
       // 有栈深时必须仍能真正返回（确认收敛逻辑没把正常返回也吃掉）
+      // 依赖 subPackagePage 制造栈深 2；未配置时整组跳过，避免在栈底空跑导致假失败
       if (CFG.subPackagePage) {
         await step('导航', 'navigate_to', { url: CFG.subPackagePage }, ({ isError, text }) =>
           isError ? WA(`跳转子包页失败: ${short(text, 120)}`) : text.trim(), 60000);
+        await step('导航', 'navigate_back', { delta: 1 }, ({ isError, text }) =>
+          !isError && /Navigated back 1 page/.test(text) ? '栈深 2 时 delta=1 仍能真正返回 ✓' : NO(short(text)), 60000);
+        await step('导航', 'page_stack', {}, ({ json }) =>
+          json.depth === 1 ? '已回到栈底 ✓' : WA(`预期 depth=1，实际 ${json.depth}`));
       } else {
-        log('  [SKIP] 子包跳转用例：e2e.config.js 未配置 subPackagePage');
+        log('  [SKIP] 子包跳转 + 栈深 2 返回用例：e2e.config.js 未配置 subPackagePage');
       }
-      await step('导航', 'navigate_back', { delta: 1 }, ({ isError, text }) =>
-        !isError && /Navigated back 1 page/.test(text) ? '栈深 2 时 delta=1 仍能真正返回 ✓' : NO(short(text)), 60000);
-      await step('导航', 'page_stack', {}, ({ json }) =>
-        json.depth === 1 ? '已回到栈底 ✓' : WA(`预期 depth=1，实际 ${json.depth}`));
 
       // ===== H. run_check / auto_test 参数路径 =====
       log('\n=== H · run_check / auto_test 参数路径 ===');
@@ -443,10 +447,14 @@ async function main() {
         isError ? WA(`blocker=${json.blocker || '-'} ${short(json.error, 140)}`) : `${json.imageWidth}x${json.imageHeight} quality=30 ✓`,
         120000
       );
-      await step('wechatide', 'simulator_screenshot', { wait: 1, waitForSelector: CFG.containerSelector || '.page' }, ({ json, isError }) =>
-        isError ? WA(`waitForSelector 场景: ${short(json.error, 140)}`) : `带 wait + waitForSelector → ${json.imageWidth}x${json.imageHeight}`,
-        120000
-      );
+      if (CFG.containerSelector) {
+        await step('wechatide', 'simulator_screenshot', { wait: 1, waitForSelector: CFG.containerSelector }, ({ json, isError }) =>
+          isError ? WA(`waitForSelector 场景: ${short(json.error, 140)}`) : `带 wait + waitForSelector → ${json.imageWidth}x${json.imageHeight}`,
+          120000
+        );
+      } else {
+        log('  [SKIP] waitForSelector 截图用例：e2e.config.js 未配置 containerSelector');
+      }
       await step(
         'wechatide',
         'simulator_screenshot',

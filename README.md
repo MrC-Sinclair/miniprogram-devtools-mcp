@@ -50,27 +50,29 @@ AI 对话里说人话即可（"连上开发者工具" → `ensure_ready`；"读�
 
 ### 连接自愈：不必记得先连接
 
-所有依赖连接的工具（automator 直连 14 个 + wechatide 需项目窗口的 7 个）在 `dispatch()` 统一过一道 `ensureAlive` 闸门：**活着直接放行，死了自动重连，仍连不上才返回 `connection_lost` 结构化 blocker。**
+automator 直连工具（14 个）在 `dispatch()` 统一过一道 `ensureAlive` 闸门：**活着直接放行，死了自动重连，仍连不上才返回 `connection_lost` 结构化 blocker。**
 
-IDE 重启 / 9420 被别的客户端占用 / 久置不用都会让 ws 静默断开，而 `mp` 引用还在——旧逻辑只查 `mp` 是否为 null，于是放行，下游抛一堆底层 ws 错误，表现为「截图/console 偶发失败、重试又好了」。现在这一层在入口处拦掉，调用方不需要记得先 `ensure_ready`，每个 handler 也不必各写一遍重试。
+wechatide 通道工具（截图 / console / network / 预览 / 上传 / 透传 7 个）依赖的是 IDE 项目窗口而不是 ws，只做**软清理**：探活发现 `mp` 引用已死就丢掉，但不自动重连、不拉起 `cli auto`（避免探活失败误触发 App 重载）；窗口问题由官方 CLI 错误分类返回 `ide_window_not_active` blocker，按提示显式 `ensure_ready` 即可。
+
+IDE 重启 / 9420 被别的客户端占用 / 久置不用都会让 ws 静默断开，而 `mp` 引用还在——旧逻辑只查 `mp` 是否为 null，于是放行，下游抛一堆底层 ws 错误。现在这一层在入口处拦掉，调用方不需要记得先 `ensure_ready`，每个 handler 也不必各写一遍重试。
 
 - 探活有 2s 缓存窗口（`WECHAT_DEVTOOLS_ALIVE_CACHE_MS` 可调），连续调用几乎零额外开销
 - `WECHAT_DEVTOOLS_AUTO_HEAL=0` 退回旧行为（只查 `mp` 是否为 null），用于对比测试
-- `ensure_ready` 仍然值得显式调用：它会等运行时就绪，避免冷启动后首条调用超时
+- `ensure_ready` 仍然值得显式调用：它会等运行时就绪，避免冷启动后首条调用超时；并返回 `viewReady`（视图层探针）与 `windowReady`（项目窗口检查）——`viewReady:false` 时逻辑层仍可用、不阻断，但元素查询/页面渲染会失败，返回值里会带 `warning` 说明原因
 
 ### automator 直连（20）
 
 | 工具 | 作用 | 关键参数 |
 |---|---|---|
 | `auto_test` | 一键联调：定位项目 → 连接 → preflight → run_check，合并报告；preflight 有 error 时短路 | `projectPath`、`port`、`checkName` |
-| `ensure_ready` | 确保调试就绪（扫端口→启动 cli.bat→连接），失败返回结构化 blocker；就绪后顺带最大化 IDE 窗口 | `projectPath`、`port`、`maximizeWindow` |
+| `ensure_ready` | 确保调试就绪（扫端口→启动 cli.bat→连接），失败返回结构化 blocker；就绪后顺带最大化 IDE 窗口，并返回 `viewReady` / `windowReady` 诊断字段（`viewReady:false` 不阻断，只带 `warning` 提示视图层未渲染） | `projectPath`、`port`、`maximizeWindow` |
 | `connect` / `disconnect` / `status` | 连接 / 断开（不关 IDE）/ 查状态与当前页 | `port`（默认 9420） |
 | `evaluate` | 逻辑层执行 JS 函数 | `fn`（必填，函数表达式如 `() => 1+2`） |
 | `page_stack` / `get_current_page` | 页面栈 / 当前页（路径、query、data） | — |
 | `navigate_to` / `navigate_back` | 跳转 / 返回；tabBar 页自动降级 switchTab，delta 越界自动收敛 | `url`；`delta` |
 | `call_wx_api` | 调同步 `wx.*` API | `method`（必填）、`args` |
 | `get_data` | 读当前页 data | — |
-| `element_tap` / `element_input` / `element_scroll` | 点击 / 输入 / 滚动（容器级仅 `<scroll-view>`） | `selector`、`value`、`x`、`y` |
+| `element_tap` / `element_input` / `element_scroll` | 点击 / 输入 / 滚动（容器级仅 `<scroll-view>`）；找不到元素时按 `waitMs` 短等待重试（默认 1500ms），视图层未渲染返回 `view_layer_not_ready` 而不是 `Element not found` | `selector`、`value`、`x`、`y`、`waitMs` |
 | `preflight` | 静态自检（免连 IDE）：JSON / 页面源码 / 组件四件套 / tabBar / miniprogram_npm / 端口 | `projectPath`、`port` |
 | `rebuild` | close→open→auto 自动重编译并重连，自愈 IDE 坏状态 | `projectPath`、`port`、`timeoutMs` |
 | `build_npm` | `cli build-npm`，修 preflight 的 npm 未构建告警 | `projectPath` |
@@ -121,14 +123,15 @@ IDE 重启 / 9420 被别的客户端占用 / 久置不用都会让 ws 静默断�
 | 登录失效 | 扫码登录后重试 |
 | `wechatide_auth_required` | 冷启动未完成或需重新授权：等 10-20s 或点「同意」，别改安全设置 |
 | `task_not_found` | taskId 已失效：重新调用原工具，别继续轮询 |
-| `ide_window_not_active` | 项目窗口没打开 / 最小化到托盘：切到前台再试 |
+| `ide_window_not_active` | 项目窗口没打开 / 最小化到托盘 / 官方 CLI 报 `project window not found`（常见于只有 `cli auto` 启动、路径大小写或副本不一致）：切到前台或正常用界面打开项目后重试 |
+| `view_layer_not_ready` | 逻辑层已连上但视图层没渲染（模拟器没出画面）：在 DevTools 界面里正常打开项目窗口，确认模拟器显示当前页后重试；先看 `ensure_ready` 的 `viewReady` / `window` 字段 |
 | 截图只有百来像素宽、看不出问题 | IDE 窗口被压小，模拟器跟着缩。`simulator_screenshot` 已默认自动最大化；仍偏小说明模拟器缩放档位不是 100%（官方无接口可调，手动拨到 100%），或改用 `evaluate` + `createSelectorQuery` 做结构化断言 |
 | 单个工具卡满超时 | `projectPath` 大小写与 DevTools 记录不一致：留空走自动探测 |
 | IDE 里导入多个同名 / 同 AppID 项目，自动探测连错 | MCP 配置里设 `WECHAT_DEVTOOLS_PROJECT` 指向项目绝对路径，或调用时显式传 `projectPath`；`status` / `evaluate` 等无此参数的工具靠 `currentPagePath` 复核；必要时把副本从 IDE 项目列表移除 |
 | `command_quote_issue` | Windows 吞双引号：grep 正则用单引号 `'error\|fail'` |
 | connect 失败 / 超时 | 端口没起：AI 调 `ensure_ready`，或手动 `cli.bat auto --project X --auto-port 9420`，等 30s |
 | `evaluate` 报 Unexpected number | `fn` 须是函数表达式 `() => ...` |
-| `element_tap` 报 Element not found | 选择器不对 / 未渲染：先 `get_current_page`，异步渲染等 1s |
+| `element_tap` 报 Element not found | 选择器不对 / 未渲染：先 `get_current_page` 看当前路由；工具已默认短等待 1.5s（`waitMs` 可调）并附带当前页面与页面栈；若视图层没渲染会改报 `view_layer_not_ready` |
 | 客户端看不到工具 | mcp.json 格式错误或没重启客户端 |
 | 偶发失败、重试又好了 | ws 静默断开，已由连接自愈自动处理。若设了 `WECHAT_DEVTOOLS_AUTO_HEAL=0`，去掉即可恢复自愈 |
 | `connection_lost` | 自动重连也没成功：按 hint 重试，或 `rebuild` 自愈 IDE 坏状态 |
@@ -141,7 +144,7 @@ BLE 不可用（模拟器 `brand: devtools`）；`call_wx_api` 仅同步 API；�
 
 ## 开发
 
-`node --check index.js` → `npm run smoke`（免 IDE）→ `node e2e-all-tools.js`（需 IDE，产物 gitignore 勿提交）。自定义用例放 `checks/*.js`（通用）或 `checks/examples/`（项目专属），模板 `_template.js`。发布：`npm version minor && npm publish`（`files` 白名单须含 `smoke.js`）。
+`node --check index.js` → `npm run smoke`（免 IDE）→ `node e2e-all-tools.js`（需 IDE，产物 gitignore 勿提交）。e2e 的项目专属夹具来自 `e2e.config.js`（已 gitignore，不随仓库分发）：未配置时依赖夹具的用例自动 SKIP，其余照跑；要全量覆盖就 `cp e2e.config.example.js e2e.config.js` 按注释填自己项目，**不要把真实路径/选择器提交出去**。自定义用例放 `checks/*.js`（通用）或 `checks/examples/`（项目专属），模板 `_template.js`。发布：`npm version minor && npm publish`（`files` 白名单须含 `smoke.js`）。
 
 ## License
 

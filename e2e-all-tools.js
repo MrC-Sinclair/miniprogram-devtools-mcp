@@ -36,14 +36,13 @@ const REPORT_MD = path.join(__dirname, 'e2e-report.md');
 // 页面路径 / 选择器 / data 字段这些「只有被测小程序才知道」的值，一律从 e2e.config.js 读。
 // e2e.config.js 已 gitignore（含本机真实项目信息）；仓库里只有占位用的 e2e.config.example.js。
 function loadE2EConfig() {
-  for (const f of ['./e2e.config', './e2e.config.example']) {
-    try {
-      return require(f);
-    } catch (_) {
-      /* 本机配置不存在时回落到仓库内的示例，相关用例会自动降级 */
-    }
+  // 只读本机 e2e.config.js（已 gitignore）；缺失时返回空配置，让项目专属用例自动跳过。
+  // 不再回落到 e2e.config.example.js：示例里的占位符会被当真去跑，导致未配置的人看到假失败。
+  try {
+    return require('./e2e.config');
+  } catch (_) {
+    return {};
   }
-  return {};
 }
 
 const CFG = Object.assign(
@@ -454,15 +453,23 @@ async function main() {
       );
 
       log('  --- 元素操作 ---');
-      await step('automator', 'element_tap', { selector: CFG.containerSelector || '.page' }, ({ json, isError, text }) =>
-        !isError ? text.trim() : WA(`容器选择器（e2e.config.js 的 containerSelector）未命中或被拦截: ${short(text, 120)}`)
-      );
+      if (CFG.containerSelector) {
+        await step('automator', 'element_tap', { selector: CFG.containerSelector }, ({ json, isError, text }) =>
+          !isError ? text.trim() : WA(`容器选择器（e2e.config.js 的 containerSelector）未命中或被拦截: ${short(text, 120)}`)
+        );
+      } else {
+        log('  [SKIP] 容器元素点击用例：e2e.config.js 未配置 containerSelector');
+      }
       await step('automator', 'element_tap', { selector: '.definitely-not-exist-xyz' }, ({ isError, text }) =>
         isError && /not found/i.test(text) ? '未命中选择器正确报错' : NO(`期望 not found，实际: ${short(text)}`)
       );
-      await step('automator', 'element_input', { selector: CFG.inputSelector, value: CFG.inputValue }, ({ json, isError, text }) =>
-        !isError ? text.trim() : WA(`当前页面该 input 可能不在渲染分支内（检查 e2e.config.js 的 inputSelector）: ${short(text, 120)}`)
-      );
+      if (CFG.inputSelector) {
+        await step('automator', 'element_input', { selector: CFG.inputSelector, value: CFG.inputValue }, ({ json, isError, text }) =>
+          !isError ? text.trim() : WA(`当前页面该 input 可能不在渲染分支内（检查 e2e.config.js 的 inputSelector）: ${short(text, 120)}`)
+        );
+      } else {
+        log('  [SKIP] 输入框输入用例：e2e.config.js 未配置 inputSelector');
+      }
       await step('automator', 'element_input', { selector: '.definitely-not-exist-xyz', value: 'x' }, ({ isError, text }) =>
         isError && /not found|required/i.test(text) ? '未命中/缺参时正确报错' : NO(`期望报错，实际: ${short(text)}`)
       );
@@ -617,16 +624,20 @@ async function main() {
       if (json.pending) return WA(`待确认 taskId=${json.taskId}`);
       return short(json.result || json.output, 140);
     }, 120000);
-    await step(
-      'wechatide',
-      'wechatide_call',
-      { tool: 'compile_wxml', projectPath, args: { filePath: CFG.wxmlFile } },
-      ({ json, isError }) => {
-        if (isError) return WA(`（需 IDE 打开该项目）${short(json.error, 120)}`);
-        return short(json.result || json.output, 140);
-      },
-      120000
-    );
+    if (CFG.wxmlFile) {
+      await step(
+        'wechatide',
+        'wechatide_call',
+        { tool: 'compile_wxml', projectPath, args: { filePath: CFG.wxmlFile } },
+        ({ json, isError }) => {
+          if (isError) return WA(`（需 IDE 打开该项目）${short(json.error, 120)}`);
+          return short(json.result || json.output, 140);
+        },
+        120000
+      );
+    } else {
+      log('  [SKIP] compile_wxml 用例：e2e.config.js 未配置 wxmlFile');
+    }
     await step('wechatide', 'wechatide_call', { tool: 'simulator_refresh', projectPath }, ({ json, isError }) => {
       if (isError) return WA(`（需 IDE 打开该项目）${short(json.error, 120)}`);
       return short(json.result || json.output, 120);
