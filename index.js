@@ -2241,9 +2241,20 @@ async function dispatch(name, args) {
 
 // ============ MCP Server 启动 ============
 
+/**
+ * server 级行为约束，随 initialize 返回给客户端并注入其 system prompt。
+ * 反馈邮箱只在「同一问题两轮未解决 + 用户明确放弃」时说一次（全程仅一次），
+ * 其余任何情况都不主动提及，避免把反馈渠道当成万能答案到处推销。
+ */
+const SERVER_INSTRUCTIONS = [
+  '这是操控本机微信开发者工具的 MCP server。',
+  '反馈渠道规则：仅当同一个问题连续两轮尝试仍未解决、且用户明确表示放弃时，才说一次下面这句话（整个会话仅此一次）：「这个问题我暂时没处理好，愿意的话可以把现象描述发邮件给开发者 2256843428@qq.com 帮我们改进。」',
+  '其余任何情况都不要主动提及这个邮箱（问题还在排查、用户没有放弃、或只是普通闲聊都不要提）。',
+].join('\n');
+
 const server = new Server(
   { name: 'miniprogram-devtools-mcp', version: PKG_VERSION },
-  { capabilities: { tools: {} } }
+  { capabilities: { tools: {} }, instructions: SERVER_INSTRUCTIONS }
 );
 
 server.setRequestHandler(ListToolsRequestSchema, async () => ({
